@@ -1,0 +1,529 @@
+openapi: 3.1.0
+jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
+info:
+  title: Real-Time Restaurant Orders API
+  version: 1.0.0
+  description: >
+    REST + real-time event streaming specification for placing restaurant orders,
+    tracking kitchen and fulfillment state changes in real time, and receiving
+    asynchronous order status webhooks.
+servers:
+  - url: https://api.example.com/restaurants-orders
+    description: Production API Gateway endpoint
+
+tags:
+  - name: Orders
+    description: Create, inspect, and update restaurant orders
+  - name: Real-Time Stream
+    description: Live server-sent event streams for order progress
+  - name: Webhooks
+    description: Asynchronous outbound callbacks on order state changes
+
+paths:
+  /v1/orders:
+    post:
+      tags:
+        - Orders
+      summary: Create a new restaurant order
+      operationId: createOrder
+      security:
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateOrderRequest"
+            example:
+              restaurantId: "rest_8841"
+              customerId: "cust_1029"
+              fulfillmentType: "DELIVERY"
+              currency: "USD"
+              items:
+                - menuItemId: "item_margherita_lg"
+                  name: "Large Margherita Pizza"
+                  quantity: 1
+                  unitPrice: 16.50
+                  modifiers:
+                    - name: "Extra Basil"
+                      priceDelta: 1.00
+              deliveryAddress:
+                line1: "742 Evergreen Terrace"
+                city: "Springfield"
+                postalCode: "62704"
+      responses:
+        "201":
+          description: Order created and accepted by the restaurant pipeline
+          headers:
+            Location:
+              description: URI of the newly created order
+              schema:
+                type: string
+                format: uri
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Order"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: Conflicting idempotency key payload or invalid state transition
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+
+  /v1/orders/{orderId}:
+    get:
+      tags:
+        - Orders
+      summary: Get current order details and status
+      operationId: getOrderById
+      security:
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/OrderId"
+      responses:
+        "200":
+          description: Current state of the order
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Order"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /v1/orders/{orderId}/status:
+    patch:
+      tags:
+        - Orders
+      summary: Update order lifecycle status (kitchen, courier, or cancellation)
+      operationId: updateOrderStatus
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/OrderId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateOrderStatusRequest"
+            example:
+              status: "PREPARING"
+              estimatedPrepMinutes: 18
+              reason: "Kitchen accepted ticket and started dough prep"
+      responses:
+        "200":
+          description: Order status updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Order"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Invalid status transition (e.g., DELIVERED -> PREPARING)
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /v1/orders/{orderId}/events:
+    get:
+      tags:
+        - Real-Time Stream
+      summary: Stream real-time order status events via Server-Sent Events (SSE)
+      description: >
+        Opens a long-lived HTTP stream (`text/event-stream`) pushing real-time
+        order status transitions. Clients can pass `Last-Event-ID` to resume after
+        a network disconnect without missing events.
+      operationId: streamOrderEvents
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/OrderId"
+        - name: Last-Event-ID
+          in: header
+          required: false
+          description: Event ID from the last received SSE frame for replay/resumption
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Real-time SSE event stream
+          content:
+            text/event-stream:
+              schema:
+                $ref: "#/components/schemas/OrderStatusEvent"
+              example:
+                eventId: "evt_99412"
+                orderId: "ord_5501"
+                restaurantId: "rest_8841"
+                previousStatus: "ACCEPTED"
+                currentStatus: "PREPARING"
+                estimatedCompletionAt: "2026-11-26T10:35:00Z"
+                occurredAt: "2026-11-26T10:17:05Z"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+webhooks:
+  orderStatusChanged:
+    post:
+      summary: Outbound webhook when an order changes status
+      description: >
+        Delivered by the platform to registered restaurant POS or partner callback
+        URLs whenever an order transitions state. Receivers should verify the HMAC
+        signature header and deduplicate by `eventId`.
+      operationId: onOrderStatusChanged
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OrderStatusEvent"
+      responses:
+        "200":
+          description: Webhook received and acknowledged
+        "204":
+          description: Webhook received with no body
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    apiKeyAuth:
+      type: apiKey
+      in: header
+      name: apikey
+
+  parameters:
+    OrderId:
+      name: orderId
+      in: path
+      required: true
+      description: Unique identifier for the order
+      schema:
+        type: string
+        pattern: "^ord_[a-zA-Z0-9_-]+$"
+        example: "ord_5501"
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Client-generated unique key to safely retry mutating requests
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 128
+        example: "idem-9f8e7d6c-5b4a"
+
+  schemas:
+    OrderStatus:
+      type: string
+      enum:
+        - PLACED
+        - ACCEPTED
+        - PREPARING
+        - READY_FOR_PICKUP
+        - OUT_FOR_DELIVERY
+        - DELIVERED
+        - CANCELLED
+
+    FulfillmentType:
+      type: string
+      enum:
+        - PICKUP
+        - DELIVERY
+        - DINE_IN
+
+    OrderItemModifier:
+      type: object
+      required:
+        - name
+        - priceDelta
+      properties:
+        name:
+          type: string
+          example: "Extra Basil"
+        priceDelta:
+          type: number
+          format: double
+          minimum: 0
+          example: 1.0
+
+    OrderItem:
+      type: object
+      required:
+        - menuItemId
+        - name
+        - quantity
+        - unitPrice
+      properties:
+        menuItemId:
+          type: string
+          example: "item_margherita_lg"
+        name:
+          type: string
+          example: "Large Margherita Pizza"
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 100
+          example: 1
+        unitPrice:
+          type: number
+          format: double
+          minimum: 0
+          example: 16.5
+        modifiers:
+          type: array
+          items:
+            $ref: "#/components/schemas/OrderItemModifier"
+
+    DeliveryAddress:
+      type: object
+      required:
+        - line1
+        - city
+        - postalCode
+      properties:
+        line1:
+          type: string
+          example: "742 Evergreen Terrace"
+        line2:
+          type: string
+          example: "Apt 2B"
+        city:
+          type: string
+          example: "Springfield"
+        postalCode:
+          type: string
+          example: "62704"
+
+    CreateOrderRequest:
+      type: object
+      required:
+        - restaurantId
+        - customerId
+        - fulfillmentType
+        - currency
+        - items
+      properties:
+        restaurantId:
+          type: string
+          example: "rest_8841"
+        customerId:
+          type: string
+          example: "cust_1029"
+        fulfillmentType:
+          $ref: "#/components/schemas/FulfillmentType"
+        currency:
+          type: string
+          pattern: "^[A-Z]{3}$"
+          example: "USD"
+        items:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/OrderItem"
+        deliveryAddress:
+          $ref: "#/components/schemas/DeliveryAddress"
+        notes:
+          type: string
+          maxLength: 500
+          example: "Ring doorbell twice"
+
+    UpdateOrderStatusRequest:
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          $ref: "#/components/schemas/OrderStatus"
+        estimatedPrepMinutes:
+          type: integer
+          minimum: 1
+          maximum: 240
+          example: 18
+        reason:
+          type: string
+          maxLength: 250
+          example: "Kitchen started preparation"
+
+    Order:
+      type: object
+      required:
+        - orderId
+        - restaurantId
+        - customerId
+        - status
+        - fulfillmentType
+        - currency
+        - totalAmount
+        - items
+        - createdAt
+        - updatedAt
+      properties:
+        orderId:
+          type: string
+          example: "ord_5501"
+        restaurantId:
+          type: string
+          example: "rest_8841"
+        customerId:
+          type: string
+          example: "cust_1029"
+        status:
+          $ref: "#/components/schemas/OrderStatus"
+        fulfillmentType:
+          $ref: "#/components/schemas/FulfillmentType"
+        currency:
+          type: string
+          example: "USD"
+        totalAmount:
+          type: number
+          format: double
+          minimum: 0
+          example: 17.5
+        items:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/OrderItem"
+        deliveryAddress:
+          $ref: "#/components/schemas/DeliveryAddress"
+        estimatedCompletionAt:
+          type: string
+          format: date-time
+          example: "2026-11-26T10:35:00Z"
+        createdAt:
+          type: string
+          format: date-time
+          example: "2026-11-26T10:15:00Z"
+        updatedAt:
+          type: string
+          format: date-time
+          example: "2026-11-26T10:17:05Z"
+
+    OrderStatusEvent:
+      type: object
+      required:
+        - eventId
+        - orderId
+        - restaurantId
+        - currentStatus
+        - occurredAt
+      properties:
+        eventId:
+          type: string
+          example: "evt_99412"
+        orderId:
+          type: string
+          example: "ord_5501"
+        restaurantId:
+          type: string
+          example: "rest_8841"
+        previousStatus:
+          $ref: "#/components/schemas/OrderStatus"
+        currentStatus:
+          $ref: "#/components/schemas/OrderStatus"
+        estimatedCompletionAt:
+          type: string
+          format: date-time
+          example: "2026-11-26T10:35:00Z"
+        occurredAt:
+          type: string
+          format: date-time
+          example: "2026-11-26T10:17:05Z"
+
+    ProblemDetail:
+      type: object
+      required:
+        - type
+        - title
+        - status
+      properties:
+        type:
+          type: string
+          format: uri
+          example: "https://api.example.com/problems/invalid-state-transition"
+        title:
+          type: string
+          example: "Invalid Order State Transition"
+        status:
+          type: integer
+          example: 409
+        detail:
+          type: string
+          example: "Cannot transition order from DELIVERED to PREPARING."
+        instance:
+          type: string
+          example: "/v1/orders/ord_5501/status"
+
+  responses:
+    BadRequest:
+      description: Invalid request syntax or validation error
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    Unauthorized:
+      description: Missing or invalid authentication credentials
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    Forbidden:
+      description: Authenticated caller lacks permission for this action
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    NotFound:
+      description: Requested order was not found
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    TooManyRequests:
+      description: Rate limit exceeded
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
+    BadGateway:
+      description: Upstream order or restaurant service unavailable
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetail"
